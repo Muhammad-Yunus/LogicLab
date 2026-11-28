@@ -1,0 +1,6 @@
+{
+  "name": "LogicLab",
+  "description": "Interactive FPGA board simulation, digital waveform viewer, SystemVerilog editor, and hardware verification platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
