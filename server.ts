@@ -249,7 +249,7 @@ async function loadFullWorkspace(projectId: number) {
   );
 
   let simulationRun = simList[0] ?? null;
-  const hw = hwList[0] ?? null;
+  let hw = hwList[0] ?? null;
   const simOut = await compileAndSimulate({
     files: files.map((f) => ({
       path: f.path,
@@ -266,14 +266,43 @@ async function loadFullWorkspace(projectId: number) {
   });
 
   if (
+    hw &&
+    hw.powerOn &&
+    hw.isRunning &&
+    simOut.compileErrors.length === 0 &&
+    (hw.ledsMask !== simOut.evaluatedLedsMask || hw.sevenSegHex !== simOut.sevenSegHex)
+  ) {
+    const [updatedHw] = await db
+      .update(hardwareStates)
+      .set({
+        ledsMask: simOut.evaluatedLedsMask,
+        sevenSegHex: simOut.sevenSegHex,
+        updatedAt: new Date(),
+      })
+      .where(eq(hardwareStates.id, hw.id))
+      .returning();
+    hw = updatedHw ?? hw;
+  }
+
+  if (
     simulationRun &&
-    (!simulationRun.netlistNodes?.[0]?.pins || !simulationRun.netlistEdges?.[0]?.fromPin)
+    (simulationRun.moduleCount !== simOut.moduleCount ||
+      simulationRun.cellCount !== simOut.cellCount ||
+      !simulationRun.netlistNodes?.[0]?.pins ||
+      !simulationRun.netlistEdges?.[0]?.fromPin ||
+      JSON.stringify(simulationRun.netlistNodes) !== JSON.stringify(simOut.netlistNodes) ||
+      JSON.stringify(simulationRun.waveformData) !== JSON.stringify(simOut.waveformData))
   ) {
     const [updated] = await db
       .update(simulationRuns)
       .set({
+        moduleCount: simOut.moduleCount,
+        cellCount: simOut.cellCount,
+        waveformData: simOut.waveformData,
+        testbenchResults: simOut.testbenchResults,
         netlistNodes: simOut.netlistNodes,
         netlistEdges: simOut.netlistEdges,
+        placedCells: simOut.placedCells,
         updatedAt: new Date(),
       })
       .where(eq(simulationRuns.id, simulationRun.id))
@@ -299,7 +328,7 @@ async function loadFullWorkspace(projectId: number) {
     revisions,
     copilotMessages: messages,
     parsedModules: parsed.modules,
-    compileErrors: parsed.compileErrors,
+    compileErrors: simOut.compileErrors,
     ledTelemetry: simOut.ledTelemetry,
   };
 }

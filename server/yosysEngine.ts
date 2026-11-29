@@ -228,6 +228,155 @@ function detectTopModuleName(rtlFiles: FileSnapshotItem[], hint?: string): strin
   return allNames[0] ?? 'top_module';
 }
 
+function getReachableRtlFiles(
+  rtlFiles: FileSnapshotItem[],
+  topModule: string
+): FileSnapshotItem[] {
+  const fileByModule = new Map<string, FileSnapshotItem>();
+  const headerOrPkgFiles = new Set<FileSnapshotItem>();
+
+  for (const f of rtlFiles) {
+    if (/\.(svh|vh)$/i.test(f.path)) {
+      headerOrPkgFiles.add(f);
+    }
+    const stripped = f.content
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/[^\n]*/g, '');
+    if (/\bpackage\s+[a-zA-Z_][a-zA-Z0-9_]*/.test(stripped)) {
+      headerOrPkgFiles.add(f);
+    }
+    for (const m of stripped.matchAll(/\bmodule\s+([a-zA-Z_][a-zA-Z0-9_]*)\b/g)) {
+      fileByModule.set(m[1], f);
+    }
+  }
+
+  const topFile = fileByModule.get(topModule);
+  if (!topFile) return rtlFiles;
+
+  const reachable = new Set<FileSnapshotItem>(headerOrPkgFiles);
+  const queue: FileSnapshotItem[] = [topFile];
+  reachable.add(topFile);
+
+  const knownModules = Array.from(fileByModule.keys());
+
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    const stripped = cur.content
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/[^\n]*/g, '');
+
+    for (const modName of knownModules) {
+      const targetFile = fileByModule.get(modName);
+      if (!targetFile || reachable.has(targetFile)) continue;
+      const refRegex = new RegExp(`\\b${modName}\\b`);
+      if (refRegex.test(stripped)) {
+        reachable.add(targetFile);
+        queue.push(targetFile);
+      }
+    }
+  }
+
+  return rtlFiles.filter((f) => reachable.has(f));
+}
+
+async function runYosysCompilePass(
+  targetFiles: FileSnapshotItem[],
+  topModule: string,
+  defaultFile: string
+): Promise<YosysCompileResult> {
+  const { tree, paths } = buildYosysFsTree(targetFiles);
+  const quotedPaths = paths.map((p) => `"${p}"`).join(' ');
+  const yosysScript = [
+    `read_verilog -sv ${quotedPaths}`,
+    `hierarchy -check -top ${topModule}`,
+    `proc`,
+    `opt_expr`,
+    `opt_clean`,
+    `memory_dff`,
+    `opt_clean`,
+    `write_json hier.json`,
+    `flatten`,
+    `opt_expr`,
+    `opt_clean`,
+    `write_json flat.json`,
+  ].join('; ');
+
+  let stdoutStr = '';
+  let stderrStr = '';
+  const decoder = new TextDecoder();
+
+  try {
+    const outTree = await runYosys(['-q', '-p', yosysScript], tree, {
+      fetchProgress: () => {},
+      stdout: (bytes) => {
+        if (bytes) stdoutStr += decoder.decode(bytes, { stream: true });
+      },
+      stderr: (bytes) => {
+        if (bytes) stderrStr += decoder.decode(bytes, { stream: true });
+      },
+    });
+
+    const hierRaw = outTree?.['hier.json'];
+    const flatRaw = outTree?.['flat.json'];
+    if (typeof hierRaw !== 'string' || typeof flatRaw !== 'string') {
+      const diag = parseYosysDiagnostics(`${stderrStr}\n${stdoutStr}`, defaultFile);
+      return {
+        ok: false,
+        topModule,
+        hierJson: null,
+        flatJson: null,
+        compileErrors:
+          diag.errors.length > 0
+            ? diag.errors
+            : [{ file: defaultFile, line: 1, message: 'Yosys elaboration produced no netlist.' }],
+        warnings: diag.warnings,
+        moduleCount: 0,
+        cellCount: 0,
+      };
+    }
+
+    const hierJson = JSON.parse(hierRaw) as YosysJson;
+    const flatJson = JSON.parse(flatRaw) as YosysJson;
+    const diag = parseYosysDiagnostics(`${stderrStr}\n${stdoutStr}`, defaultFile);
+
+    const moduleNames = Object.keys(hierJson.modules || {});
+    const topFlatMod = flatJson.modules?.[topModule];
+    const cellCount = Object.values(topFlatMod?.cells || {}).filter(
+      (c) => c.type !== '$scopeinfo'
+    ).length;
+
+    return {
+      ok: diag.errors.length === 0,
+      topModule,
+      hierJson,
+      flatJson,
+      compileErrors: diag.errors,
+      warnings: diag.warnings,
+      moduleCount: Math.max(1, moduleNames.length),
+      cellCount,
+    };
+  } catch (err) {
+    const diag = parseYosysDiagnostics(`${stderrStr}\n${stdoutStr}`, defaultFile);
+    const fallbackMsg =
+      err instanceof Error && !err.message.startsWith('Exited with status')
+        ? err.message
+        : 'SystemVerilog compilation failed.';
+    return {
+      ok: false,
+      topModule,
+      hierJson: null,
+      flatJson: null,
+      compileErrors:
+        diag.errors.length > 0
+          ? diag.errors
+          : [{ file: defaultFile, line: 1, message: fallbackMsg }],
+      warnings: diag.warnings,
+      moduleCount: 0,
+      cellCount: 0,
+    };
+  }
+}
+
 export async function compileRtlWithYosys(
   files: FileSnapshotItem[],
   topModuleHint?: string
@@ -259,9 +408,12 @@ export async function compileRtlWithYosys(
     };
   }
 
+  const reachableFiles = getReachableRtlFiles(rtlFiles, topModule);
+  const targetFiles = reachableFiles.length > 0 ? reachableFiles : rtlFiles;
+
   const hashInput = JSON.stringify({
     topModule,
-    files: rtlFiles.map((f) => [f.path, f.content]),
+    files: targetFiles.map((f) => [f.path, f.content]),
   });
   const cacheKey = crypto.createHash('sha256').update(hashInput).digest('hex');
   const cached = yosysCompileCache.get(cacheKey);
@@ -273,97 +425,12 @@ export async function compileRtlWithYosys(
     const cachedInside = yosysCompileCache.get(cacheKey);
     if (cachedInside) return cachedInside;
 
-    const { tree, paths } = buildYosysFsTree(rtlFiles);
-    const quotedPaths = paths.map((p) => `"${p}"`).join(' ');
-    const yosysScript = [
-      `read_verilog -sv ${quotedPaths}`,
-      `hierarchy -check -top ${topModule}`,
-      `proc`,
-      `opt_expr`,
-      `opt_clean`,
-      `memory_dff`,
-      `opt_clean`,
-      `write_json hier.json`,
-      `flatten`,
-      `opt_expr`,
-      `opt_clean`,
-      `write_json flat.json`,
-    ].join('; ');
-
-    let stdoutStr = '';
-    let stderrStr = '';
-    const decoder = new TextDecoder();
-
-    try {
-      const outTree = await runYosys(['-q', '-p', yosysScript], tree, {
-        fetchProgress: () => {},
-        stdout: (bytes) => {
-          if (bytes) stdoutStr += decoder.decode(bytes, { stream: true });
-        },
-        stderr: (bytes) => {
-          if (bytes) stderrStr += decoder.decode(bytes, { stream: true });
-        },
-      });
-
-      const hierRaw = outTree?.['hier.json'];
-      const flatRaw = outTree?.['flat.json'];
-      if (typeof hierRaw !== 'string' || typeof flatRaw !== 'string') {
-        const diag = parseYosysDiagnostics(`${stderrStr}\n${stdoutStr}`, defaultFile);
-        return {
-          ok: false,
-          topModule,
-          hierJson: null,
-          flatJson: null,
-          compileErrors:
-            diag.errors.length > 0
-              ? diag.errors
-              : [{ file: defaultFile, line: 1, message: 'Yosys elaboration produced no netlist.' }],
-          warnings: diag.warnings,
-          moduleCount: 0,
-          cellCount: 0,
-        };
-      }
-
-      const hierJson = JSON.parse(hierRaw) as YosysJson;
-      const flatJson = JSON.parse(flatRaw) as YosysJson;
-      const diag = parseYosysDiagnostics(`${stderrStr}\n${stdoutStr}`, defaultFile);
-
-      const moduleNames = Object.keys(hierJson.modules || {});
-      const topFlatMod = flatJson.modules?.[topModule];
-      const cellCount = Object.values(topFlatMod?.cells || {}).filter(
-        (c) => c.type !== '$scopeinfo'
-      ).length;
-
-      return {
-        ok: diag.errors.length === 0,
-        topModule,
-        hierJson,
-        flatJson,
-        compileErrors: diag.errors,
-        warnings: diag.warnings,
-        moduleCount: Math.max(1, moduleNames.length),
-        cellCount,
-      };
-    } catch (err) {
-      const diag = parseYosysDiagnostics(`${stderrStr}\n${stdoutStr}`, defaultFile);
-      const fallbackMsg =
-        err instanceof Error && !err.message.startsWith('Exited with status')
-          ? err.message
-          : 'SystemVerilog compilation failed.';
-      return {
-        ok: false,
-        topModule,
-        hierJson: null,
-        flatJson: null,
-        compileErrors:
-          diag.errors.length > 0
-            ? diag.errors
-            : [{ file: defaultFile, line: 1, message: fallbackMsg }],
-        warnings: diag.warnings,
-        moduleCount: 0,
-        cellCount: 0,
-      };
+    const pass1 = await runYosysCompilePass(targetFiles, topModule, defaultFile);
+    if (!pass1.ok && targetFiles.length < rtlFiles.length) {
+      const passAll = await runYosysCompilePass(rtlFiles, topModule, defaultFile);
+      if (passAll.ok) return passAll;
     }
+    return pass1;
   });
 
   setCacheEntry(cacheKey, result);
@@ -642,28 +709,37 @@ export class YosysRtlilCircuit {
 
   getWideRegisters(): Array<{ name: string; width: number; bits: YosysBit[] }> {
     const regs: Array<{ name: string; width: number; bits: YosysBit[] }> = [];
+    const outputPortNames = new Set(
+      Object.entries(this.mod.ports)
+        .filter(([, p]) => p.direction === 'output')
+        .map(([n]) => n)
+    );
     const qSets = new Set<string>();
     for (const { cell } of this.seqCells) {
       const q = cell.connections.Q;
-      if (q && q.length >= 8) {
+      if (q && q.length >= 6) {
         qSets.add(q.join(','));
       }
     }
     for (const [name, nn] of Object.entries(this.mod.netnames)) {
-      if (nn.hide_name || name.startsWith('$')) continue;
-      if (nn.bits.length >= 8 && qSets.has(nn.bits.join(','))) {
+      if (nn.hide_name || name.startsWith('$') || outputPortNames.has(name)) continue;
+      if (nn.bits.length >= 6 && qSets.has(nn.bits.join(','))) {
         regs.push({ name, width: nn.bits.length, bits: nn.bits });
       }
     }
-    // Fallback if renamed during opt
     if (regs.length === 0) {
       for (const { name, cell } of this.seqCells) {
         const q = cell.connections.Q;
-        if (q && q.length >= 8) {
+        if (!q || q.length < 6) continue;
+        const isOutPort = Object.entries(this.mod.ports).some(
+          ([pn, pt]) => outputPortNames.has(pn) && pt.bits.length === q.length && pt.bits.every((b, idx) => b === q[idx])
+        );
+        if (!isOutPort) {
           regs.push({ name, width: q.length, bits: q });
         }
       }
     }
+    regs.sort((a, b) => b.width - a.width);
     return regs;
   }
 
@@ -1407,8 +1483,8 @@ export function buildYosysNetlist(params: {
     ([, c]) => c.type !== '$scopeinfo' && c.type !== '$print' && c.type !== '$check'
   );
 
-  // Limit schematic node count gracefully for huge designs (e.g. > 45 cells)
-  const visibleCells = cellEntries.slice(0, 48);
+  // Limit schematic node count gracefully for huge designs (e.g. > 80 cells)
+  const visibleCells = cellEntries.slice(0, 80);
   const cellNodeMap = new Map<string, NetlistNode>();
 
   visibleCells.forEach(([cellName, cell], idx) => {
@@ -1704,16 +1780,18 @@ export function buildYosysNetlist(params: {
       drv: typeof b === 'number' ? bitProducer.get(b) : undefined,
     }));
 
-    const drivenBits = bitDrivers.filter(
-      (bd) => bd.drv !== undefined || typeof bd.b === 'string' && bd.b !== 'x' && bd.b !== 'z'
+    const netDrivenBits = bitDrivers.filter((bd) => bd.drv !== undefined);
+    const constDrivenBits = bitDrivers.filter(
+      (bd) => bd.drv === undefined && typeof bd.b === 'string' && bd.b !== 'x' && bd.b !== 'z'
     );
+    const drivenBits = netDrivenBits.length > 0 ? netDrivenBits : constDrivenBits;
     const uniqueDriverNodes = new Set(drivenBits.map((bd) => bd.drv?.nodeId).filter(Boolean));
 
     const shouldSplitBits =
       port.bits.length > 1 &&
-      drivenBits.length > 0 &&
-      drivenBits.length <= 6 &&
-      (uniqueDriverNodes.size > 1 || drivenBits.length < port.bits.length);
+      netDrivenBits.length > 0 &&
+      netDrivenBits.length <= 6 &&
+      (uniqueDriverNodes.size > 1 || netDrivenBits.length < port.bits.length);
 
     if (shouldSplitBits) {
       for (const bd of drivenBits) {

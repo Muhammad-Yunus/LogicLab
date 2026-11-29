@@ -1,6 +1,16 @@
 import React, { useState, useRef, useMemo, useEffect } from 'react';
-import { Plus, Search, Clock, X, ZoomIn, ZoomOut, Maximize2 } from 'lucide-react';
-import type { SimulationRunRecord, WaveformSignal } from '../types/logiclab';
+import {
+  Plus,
+  Search,
+  Clock,
+  X,
+  ZoomIn,
+  ZoomOut,
+  Maximize2,
+  ChevronRight,
+  ChevronDown,
+} from 'lucide-react';
+import type { SignalSample, SimulationRunRecord, WaveformSignal } from '../types/logiclab';
 
 interface WaveformViewProps {
   simulationRun: SimulationRunRecord;
@@ -23,6 +33,66 @@ function getSignalValueAtTime(signal: WaveformSignal, timeNs: number): string {
   return current;
 }
 
+function buildBitSliceSignal(
+  parent: WaveformSignal,
+  baseName: string,
+  bitOffset: number,
+  displayBitIndex: number
+): WaveformSignal {
+  const bitSamples: SignalSample[] = [];
+  let prevBit: string | null = null;
+  for (const s of parent.samples) {
+    const cleanHex = s.value.replace(/^0x/i, '').trim();
+    let num = 0n;
+    try {
+      num = cleanHex ? BigInt('0x' + cleanHex) : 0n;
+    } catch {
+      num = 0n;
+    }
+    const bitStr = ((num >> BigInt(bitOffset)) & 1n).toString();
+    if (bitSamples.length === 0 || bitStr !== prevBit) {
+      bitSamples.push({ timeNs: s.timeNs, value: bitStr });
+      prevBit = bitStr;
+    }
+  }
+  return {
+    id: `${parent.id}__bit_${bitOffset}`,
+    name: `${baseName}[${displayBitIndex}]`,
+    color: parent.color,
+    width: 1,
+    isBus: false,
+    samples: bitSamples,
+  };
+}
+
+function parseBusRange(signal: WaveformSignal): {
+  baseName: string;
+  msb: number;
+  lsb: number;
+} {
+  const match = signal.name.match(/^(.+?)\[\s*(\d+)\s*:\s*(\d+)\s*\]$/);
+  if (match) {
+    return {
+      baseName: match[1],
+      msb: Number(match[2]),
+      lsb: Number(match[3]),
+    };
+  }
+  return {
+    baseName: signal.name,
+    msb: Math.max(0, signal.width - 1),
+    lsb: 0,
+  };
+}
+
+interface WaveformRowItem {
+  signal: WaveformSignal;
+  isExpandableBus: boolean;
+  isExpanded: boolean;
+  isChildBit: boolean;
+  parentId?: string;
+}
+
 export const WaveformView: React.FC<WaveformViewProps> = ({
   simulationRun,
   isRunning,
@@ -33,6 +103,7 @@ export const WaveformView: React.FC<WaveformViewProps> = ({
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [hiddenSignals, setHiddenSignals] = useState<string[]>([]);
+  const [expandedBuses, setExpandedBuses] = useState<Record<string, boolean>>({});
   const [showSignalPicker, setShowSignalPicker] = useState(false);
   const [localCursorNs, setLocalCursorNs] = useState<number>(simulationRun.cursorNs);
   const [isDragging, setIsDragging] = useState(false);
@@ -72,15 +143,60 @@ export const WaveformView: React.FC<WaveformViewProps> = ({
     return nsPerDiv;
   }, [nsPerDiv, zoomScale]);
 
-  const visibleSignals = useMemo(() => {
-    return simulationRun.waveformData.filter((sig) => {
-      if (hiddenSignals.includes(sig.id)) return false;
-      if (searchQuery.trim()) {
-        return sig.name.toLowerCase().includes(searchQuery.trim().toLowerCase());
+  const toggleBusExpand = (signalId: string) => {
+    setExpandedBuses((prev) => ({
+      ...prev,
+      [signalId]: !prev[signalId],
+    }));
+  };
+
+  const visibleRows = useMemo<WaveformRowItem[]>(() => {
+    const query = searchQuery.trim().toLowerCase();
+    const rows: WaveformRowItem[] = [];
+
+    for (const sig of simulationRun.waveformData) {
+      if (hiddenSignals.includes(sig.id)) continue;
+
+      const isExpandableBus = Boolean(sig.isBus && sig.width > 1);
+      const isExpanded = Boolean(isExpandableBus && expandedBuses[sig.id]);
+      const parentMatches = !query || sig.name.toLowerCase().includes(query);
+
+      let childRows: WaveformRowItem[] = [];
+      if (isExpandableBus && (isExpanded || query.includes('['))) {
+        const { baseName, msb, lsb } = parseBusRange(sig);
+        const step = msb >= lsb ? -1 : 1;
+        const bitCount = Math.min(sig.width, Math.abs(msb - lsb) + 1);
+        for (let i = 0; i < bitCount; i++) {
+          const displayBit = msb + i * step;
+          const bitOffset = Math.max(0, displayBit - Math.min(msb, lsb));
+          const childSig = buildBitSliceSignal(sig, baseName, bitOffset, displayBit);
+          if (!query || parentMatches || childSig.name.toLowerCase().includes(query)) {
+            childRows.push({
+              signal: childSig,
+              isExpandableBus: false,
+              isExpanded: false,
+              isChildBit: true,
+              parentId: sig.id,
+            });
+          }
+        }
       }
-      return true;
-    });
-  }, [simulationRun.waveformData, hiddenSignals, searchQuery]);
+
+      if (parentMatches || childRows.length > 0) {
+        rows.push({
+          signal: sig,
+          isExpandableBus,
+          isExpanded: isExpanded || (!parentMatches && childRows.length > 0),
+          isChildBit: false,
+        });
+        if (isExpanded || (!parentMatches && childRows.length > 0)) {
+          rows.push(...childRows);
+        }
+      }
+    }
+
+    return rows;
+  }, [simulationRun.waveformData, hiddenSignals, searchQuery, expandedBuses]);
 
   const computeTimeFromPointer = (clientX: number) => {
     if (!canvasRef.current) return localCursorNs;
@@ -162,11 +278,15 @@ export const WaveformView: React.FC<WaveformViewProps> = ({
   const cursorPercent = Math.max(0, Math.min(100, (localCursorNs / durationNs) * 100));
   const svgCoordWidth = Math.max(1000, timelineWidth);
 
-  const renderSingleBitPath = (signal: WaveformSignal, widthPx: number) => {
+  const renderSingleBitPath = (
+    signal: WaveformSignal,
+    widthPx: number,
+    rowHeight = 44
+  ) => {
     const samples = signal.samples;
     if (!samples.length) return '';
-    const yHigh = 13;
-    const yLow = 31;
+    const yHigh = Math.round(rowHeight * 0.27);
+    const yLow = Math.round(rowHeight * 0.73);
     let d = '';
 
     for (let i = 0; i < samples.length; i++) {
@@ -416,19 +536,72 @@ export const WaveformView: React.FC<WaveformViewProps> = ({
         <div
           ref={signalListRef}
           onScroll={handleSignalListScroll}
-          className="w-32 sm:w-44 shrink-0 border-r select-none bg-white border-slate-200 dark:bg-[#0b1016] dark:border-[#1b232e] overflow-y-auto overflow-x-hidden"
+          className="w-36 sm:w-48 shrink-0 border-r select-none bg-white border-slate-200 dark:bg-[#0b1016] dark:border-[#1b232e] overflow-y-auto overflow-x-hidden"
         >
           {/* Sticky Header spacer matching time axis */}
           <div className="sticky top-0 z-10 h-7 border-b bg-white border-slate-200 dark:bg-[#0b1016] dark:border-[#19212c]" />
 
-          {visibleSignals.map((sig) => {
+          {visibleRows.map((row) => {
+            const { signal: sig, isExpandableBus, isExpanded, isChildBit } = row;
             const valAtCursor = getSignalValueAtTime(sig, localCursorNs);
+
+            if (isChildBit) {
+              return (
+                <div
+                  key={sig.id}
+                  className="flex items-center justify-between h-9 pl-7 pr-3 sm:pl-9 sm:pr-4 border-b border-slate-100 dark:border-[#151c26]/50 bg-slate-50/70 dark:bg-[#0d131b]/70 hover:bg-slate-100/80 dark:hover:bg-[#131b26] transition-colors"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className="w-1.5 h-1.5 rounded-full shrink-0 opacity-80"
+                      style={{ backgroundColor: sig.color }}
+                    />
+                    <span className="text-[11px] font-mono text-slate-600 dark:text-slate-400 truncate">
+                      {sig.name}
+                    </span>
+                  </div>
+                  <span
+                    className={`hidden sm:inline text-[10.5px] font-mono tabular-nums ml-1 ${
+                      valAtCursor === '1'
+                        ? 'text-slate-700 dark:text-slate-200 font-semibold'
+                        : 'text-slate-400 dark:text-slate-500'
+                    }`}
+                  >
+                    {valAtCursor}
+                  </span>
+                </div>
+              );
+            }
+
             return (
               <div
                 key={sig.id}
-                className="flex items-center justify-between h-11 px-3 sm:px-4 border-b border-slate-100 dark:border-[#151c26]/60 hover:bg-slate-50 dark:hover:bg-[#111822] transition-colors"
+                onClick={isExpandableBus ? () => toggleBusExpand(sig.id) : undefined}
+                role={isExpandableBus ? 'button' : undefined}
+                aria-expanded={isExpandableBus ? isExpanded : undefined}
+                title={
+                  isExpandableBus
+                    ? isExpanded
+                      ? `Collapse ${sig.name} bits`
+                      : `Expand ${sig.name} bit-by-bit`
+                    : undefined
+                }
+                className={`flex items-center justify-between h-11 px-2.5 sm:px-3 border-b border-slate-100 dark:border-[#151c26]/60 hover:bg-slate-50 dark:hover:bg-[#111822] transition-colors ${
+                  isExpandableBus ? 'cursor-pointer' : ''
+                }`}
               >
-                <div className="flex items-center gap-2.5 min-w-0">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  {isExpandableBus ? (
+                    <span className="flex items-center justify-center w-4 h-4 rounded text-slate-400 dark:text-slate-500 shrink-0">
+                      {isExpanded ? (
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      )}
+                    </span>
+                  ) : (
+                    <span className="w-4 shrink-0" />
+                  )}
                   <span
                     className="w-2 h-2 rounded-full shrink-0"
                     style={{ backgroundColor: sig.color }}
@@ -501,30 +674,39 @@ export const WaveformView: React.FC<WaveformViewProps> = ({
 
             {/* Signal Waveform Rows */}
             <div className="relative z-10">
-              {visibleSignals.map((sig) => (
-                <div
-                  key={sig.id}
-                  className="h-11 border-b border-slate-200/70 dark:border-[#151c26]/70"
-                >
-                  <svg
-                    viewBox={`0 0 ${svgCoordWidth} 44`}
-                    preserveAspectRatio="none"
-                    className="w-full h-full block"
+              {visibleRows.map((row) => {
+                const { signal: sig, isChildBit } = row;
+                const rowHeight = isChildBit ? 36 : 44;
+                return (
+                  <div
+                    key={sig.id}
+                    className={`${
+                      isChildBit
+                        ? 'h-9 border-b border-slate-200/50 dark:border-[#151c26]/50 bg-slate-100/35 dark:bg-[#0c1118]/50'
+                        : 'h-11 border-b border-slate-200/70 dark:border-[#151c26]/70'
+                    }`}
                   >
-                    {sig.isBus ? (
-                      renderBusSegments(sig, svgCoordWidth)
-                    ) : (
-                      <path
-                        d={renderSingleBitPath(sig, svgCoordWidth)}
-                        fill="none"
-                        stroke={sig.color}
-                        strokeWidth="1.8"
-                        vectorEffect="non-scaling-stroke"
-                      />
-                    )}
-                  </svg>
-                </div>
-              ))}
+                    <svg
+                      viewBox={`0 0 ${svgCoordWidth} ${rowHeight}`}
+                      preserveAspectRatio="none"
+                      className="w-full h-full block"
+                    >
+                      {sig.isBus ? (
+                        renderBusSegments(sig, svgCoordWidth)
+                      ) : (
+                        <path
+                          d={renderSingleBitPath(sig, svgCoordWidth, rowHeight)}
+                          fill="none"
+                          stroke={sig.color}
+                          strokeWidth={isChildBit ? '1.4' : '1.8'}
+                          strokeOpacity={isChildBit ? 0.9 : 1}
+                          vectorEffect="non-scaling-stroke"
+                        />
+                      )}
+                    </svg>
+                  </div>
+                );
+              })}
 
               {/* Remaining empty grid rows to match oscilloscope look */}
               {Array.from({ length: 10 }).map((_, idx) => (
